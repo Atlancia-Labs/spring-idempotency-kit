@@ -1,7 +1,5 @@
 package com.atlancia.idempotency;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
 import jakarta.servlet.http.HttpServletRequest;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
@@ -16,11 +14,20 @@ import org.springframework.expression.ExpressionParser;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationFeature;
+import tools.jackson.databind.cfg.DateTimeFeature;
+import tools.jackson.databind.module.SimpleModule;
+import tools.jackson.databind.ser.std.ToStringSerializer;
 
 import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Month;
 import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Optional;
 
 @Aspect
@@ -42,9 +49,19 @@ public class IdempotencyAspect {
                              IdempotencyMetrics metrics) {
         this.storage = storage;
         this.properties = properties;
-        this.objectMapper = objectMapper;
-        this.hashObjectMapper = objectMapper.copy()
-                .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
+        // Redis may hold entries written by 1.x (Jackson 2 with Spring Boot 3 defaults), so keep that JSON format
+        this.objectMapper = objectMapper.rebuild()
+                .configureForJackson2()
+                .disable(DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS, DateTimeFeature.WRITE_DURATIONS_AS_TIMESTAMPS)
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .enable(MapperFeature.DETECT_PARAMETER_NAMES)
+                .addModule(new SimpleModule()
+                        .addSerializer(Month.class, ToStringSerializer.instance)
+                        .addSerializer(Locale.class, ToStringSerializer.instance))
+                .build();
+        this.hashObjectMapper = this.objectMapper.rebuild()
+                .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                .build();
         this.metrics = metrics;
     }
 

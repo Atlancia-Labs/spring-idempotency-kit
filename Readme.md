@@ -1,6 +1,6 @@
 # Spring Idempotency Kit
 
-A lightweight, production-ready idempotency solution for Spring Boot 3.x applications.
+A lightweight, production-ready idempotency solution for Spring Boot 4.x applications.
 
 Prevents duplicate operations in distributed systems — double payments, repeated API calls, message retries, webhook duplication — by ensuring methods execute **exactly once** for a given key.
 
@@ -24,8 +24,15 @@ Prevents duplicate operations in distributed systems — double payments, repeat
 ## Requirements
 
 - Java 21+
-- Spring Boot 3.4+
+- Spring Boot 4.x (on Spring Boot 3, stay on version 1.2.0; with Maven, add `<classifier>plain</classifier>` to that dependency)
 - Redis
+- A Jackson 3 `ObjectMapper` bean: web apps already have one, other apps need `spring-boot-starter-jackson`
+
+### Upgrading from 1.x
+
+- Version 2.0.0 requires Spring Boot 4 and Jackson 3 (`tools.jackson` packages).
+- Entries that 1.x stored in Redis stay readable, and their request hashes still match, under default Jackson settings. If you customized how values are serialized, test with real cached entries before upgrading.
+- The jar no longer has the `plain` classifier. If you added `<classifier>plain</classifier>` to get 1.x working, remove it.
 
 ## Quick Start
 
@@ -34,7 +41,7 @@ Prevents duplicate operations in distributed systems — double payments, repeat
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation("io.github.atlancia-labs:spring-idempotency-kit:0.1.0")
+    implementation("io.github.atlancia-labs:spring-idempotency-kit:2.0.0")
 }
 ```
 
@@ -185,7 +192,7 @@ public interface IdempotencyStorage {
 
 ## Metrics
 
-When Micrometer is on the classpath, the following metrics are recorded automatically:
+When your application has a Micrometer `MeterRegistry` (for example through Spring Boot Actuator), the following metrics are recorded automatically:
 
 | Metric | Type | Tags | Description |
 |--------|------|------|-------------|

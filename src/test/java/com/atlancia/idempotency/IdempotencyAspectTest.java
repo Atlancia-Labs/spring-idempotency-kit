@@ -1,6 +1,6 @@
 package com.atlancia.idempotency;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.reflect.MethodSignature;
 import org.junit.jupiter.api.BeforeEach;
@@ -16,7 +16,10 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Month;
+import java.util.Date;
 import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -96,6 +99,23 @@ class IdempotencyAspectTest {
         public String processWithMatchAndWait(String id, String payload) {
             return "result";
         }
+
+        @Idempotent(key = "#id", requestMatch = RequestMatchStrategy.REQUIRE)
+        public Order placeOrder(String id, Order order) {
+            return order;
+        }
+    }
+
+    enum Currency {
+        EUR;
+
+        @Override
+        public String toString() {
+            return "Euro";
+        }
+    }
+
+    record Order(String id, Currency currency, Month month, Locale locale, Date placedAt, int quantity) {
     }
 
     private void setupSpelMethod(String methodName, Object... args) throws Exception {
@@ -109,6 +129,7 @@ class IdempotencyAspectTest {
         return switch (methodName) {
             case "processById", "processWithOverrides", "processBothKeys", "processFailClosed", "processWithWait" -> new Class[]{String.class};
             case "processWithMatch", "processWithMatchAndWait" -> new Class[]{String.class, String.class};
+            case "placeOrder" -> new Class[]{String.class, Order.class};
             case "processWithHeader", "processNoKey" -> new Class[]{};
             default -> new Class[]{};
         };
@@ -462,9 +483,32 @@ class IdempotencyAspectTest {
                 .isInstanceOf(IdempotencyMismatchException.class);
     }
 
+    // The literals are exactly what 1.x (Spring Boot 3, Jackson 2) wrote to Redis
+    @Test
+    void entryWrittenBy1x_isStillMatchedAndReadable() throws Throwable {
+        var order = new Order("abc", Currency.EUR, Month.MARCH, Locale.US, new Date(0), 0);
+        setupSpelMethod("placeOrder", "abc", order);
+        String hashedBy1x = """
+                ["abc",{"id":"abc","currency":"EUR","month":"MARCH","locale":"en_US",\
+                "placedAt":"1970-01-01T00:00:00.000+00:00","quantity":0}]""";
+        String storedBy1x = """
+                {"id":"abc","currency":"EUR","month":"MARCH","locale":"en_US",\
+                "placedAt":"1970-01-01T00:00:00.000+00:00"}""";
+        when(storage.get("abc")).thenReturn(Optional.of(
+                new IdempotencyResult(storedBy1x, Order.class.getName(), sha256(hashedBy1x.getBytes()))));
+
+        Object result = aspect.handleIdempotent(joinPoint);
+
+        assertThat(result).isEqualTo(order);
+        verify(joinPoint, never()).proceed();
+    }
+
     private String expectedHash(Object... args) throws Exception {
-        byte[] serialized = objectMapper.writeValueAsBytes(args);
-        byte[] digest = MessageDigest.getInstance("SHA-256").digest(serialized);
+        return sha256(objectMapper.writeValueAsBytes(args));
+    }
+
+    private static String sha256(byte[] bytes) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
         return HexFormat.of().formatHex(digest);
     }
 }

@@ -1,11 +1,11 @@
 package com.atlancia.idempotency;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 
 import org.springframework.data.redis.core.ScanOptions;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
 import java.util.List;
@@ -48,7 +48,7 @@ public class RedisIdempotencyStorage implements IdempotencyStorage {
         }
         try {
             return Optional.of(objectMapper.readValue(json, IdempotencyResult.class));
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new RuntimeException("Failed to deserialize idempotency result", e);
         }
     }
@@ -66,7 +66,7 @@ public class RedisIdempotencyStorage implements IdempotencyStorage {
         try {
             String json = objectMapper.writeValueAsString(result);
             redisTemplate.opsForValue().set(resultKey(key), json, ttl);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new RuntimeException("Failed to serialize idempotency result", e);
         }
     }

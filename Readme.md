@@ -30,9 +30,17 @@ Prevents duplicate operations in distributed systems — double payments, repeat
 
 ### Upgrading from 1.x
 
-- Version 2.0.0 requires Spring Boot 4 and Jackson 3 (`tools.jackson` packages).
-- Entries that 1.x stored in Redis stay readable, and their request hashes still match, under default Jackson settings. If you customized how values are serialized, test with real cached entries before upgrading.
+- Versions 2.x require Spring Boot 4 and Jackson 3 (`tools.jackson` packages).
+- Use 2.0.1 or later: entries that 1.x stored in Redis stay readable, and their request hashes still match, under default Jackson settings. If you customized how values are serialized, test with real cached entries before upgrading.
 - The jar no longer has the `plain` classifier. If you added `<classifier>plain</classifier>` to get 1.x working, remove it.
+
+### Upgrading from 2.0.0
+
+Entries that 2.0.0 stored behave differently until they expire:
+
+- With `requestMatch = REQUIRE`, a retry gets **422** if its arguments contain an emoji (or another character outside the Basic Multilingual Plane), a `java.time.Year`, a `java.sql.Date`, a date field marked `@JsonFormat(shape = STRING)`, or a getter such as `getURL()` (two capitals in a row). The same applies while 2.0.0 and 2.0.1 instances run side by side.
+- A cached `ResponseEntity` is replayed with its status and body, but without headers.
+- A cached result with a getter such as `getURL()` is replayed with that field empty.
 
 ## Quick Start
 
@@ -41,7 +49,7 @@ Prevents duplicate operations in distributed systems — double payments, repeat
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation("io.github.atlancia-labs:spring-idempotency-kit:2.0.0")
+    implementation("io.github.atlancia-labs:spring-idempotency-kit:2.0.1")
 }
 ```
 
@@ -83,6 +91,8 @@ public OrderResponse createOrder(OrderRequest request) {
 4. Execute the method, serialize the result, store it with TTL
 5. Release the lock
 6. If the method throws an exception — release the lock, **do not cache** (allows retries)
+
+Anything the method **returns** is cached, including a `ResponseEntity` with an error status. Throw an exception if the caller should be able to retry. A replayed `ResponseEntity` keeps its status, body and headers, except `Set-Cookie`, which is never cached.
 
 ## Concurrent Request Handling
 

@@ -1,6 +1,11 @@
 package com.atlancia.idempotency;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.reflect.MethodSignature;
 import org.junit.jupiter.api.BeforeEach;
@@ -9,18 +14,23 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.ArgumentCaptor;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Month;
+import java.time.Year;
 import java.util.Date;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -104,6 +114,52 @@ class IdempotencyAspectTest {
         public Order placeOrder(String id, Order order) {
             return order;
         }
+
+        @Idempotent(key = "#id", requestMatch = RequestMatchStrategy.REQUIRE)
+        public String ship(String id, Shipment shipment) {
+            return "result";
+        }
+
+        @Idempotent(key = "#id")
+        public ResponseEntity<List<Receipt>> pay(String id) {
+            return null;
+        }
+
+        public ResponseEntity<List<Refund>> refunds() {
+            return null;
+        }
+
+        @Idempotent(key = "#id", requestMatch = RequestMatchStrategy.REQUIRE)
+        public Link link(String id, Link link) {
+            return link;
+        }
+    }
+
+    static class Link {
+        @JsonFormat(shape = JsonFormat.Shape.STRING)
+        public Date at = new Date(0);
+        private String url;
+
+        public String getURL() {
+            return url;
+        }
+
+        public void setURL(String url) {
+            this.url = url;
+        }
+    }
+
+    @JsonTypeInfo(use = JsonTypeInfo.Id.CLASS)
+    interface Refund {
+    }
+
+    record CardRefund(String id) implements Refund {
+    }
+
+    record Shipment(String note, Year year, java.sql.Date date) {
+    }
+
+    record Receipt(String id, BigDecimal amount) {
     }
 
     enum Currency {
@@ -130,6 +186,9 @@ class IdempotencyAspectTest {
             case "processById", "processWithOverrides", "processBothKeys", "processFailClosed", "processWithWait" -> new Class[]{String.class};
             case "processWithMatch", "processWithMatchAndWait" -> new Class[]{String.class, String.class};
             case "placeOrder" -> new Class[]{String.class, Order.class};
+            case "ship" -> new Class[]{String.class, Shipment.class};
+            case "pay" -> new Class[]{String.class};
+            case "link" -> new Class[]{String.class, Link.class};
             case "processWithHeader", "processNoKey" -> new Class[]{};
             default -> new Class[]{};
         };
@@ -500,6 +559,134 @@ class IdempotencyAspectTest {
         Object result = aspect.handleIdempotent(joinPoint);
 
         assertThat(result).isEqualTo(order);
+        verify(joinPoint, never()).proceed();
+    }
+
+    // 1.x hashed emoji as escape pairs, Year as text, java.sql.Date as toString() in the current time zone
+    @Test
+    void requestHashedBy1x_withEmojiYearAndSqlDate_isStillMatched() throws Throwable {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Pacific/Kiritimati"));
+            aspect = new IdempotencyAspect(storage, properties, objectMapper, null);
+            // Applications may change the default zone after the aspect was created
+            TimeZone.setDefault(TimeZone.getTimeZone("Pacific/Pago_Pago"));
+            var shipment = new Shipment("\uD83E\uDD67", Year.of(2026), java.sql.Date.valueOf("2026-03-04"));
+            setupSpelMethod("ship", "abc", shipment);
+            String hashedBy1x = """
+                    ["abc",{"note":"\\uD83E\\uDD67","year":"2026","date":"2026-03-04"}]""";
+            when(storage.get("abc")).thenReturn(Optional.of(
+                    new IdempotencyResult("\"shipped\"", "java.lang.String", sha256(hashedBy1x.getBytes()))));
+
+            assertThat(aspect.handleIdempotent(joinPoint)).isEqualTo("shipped");
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    void responseEntity_isReplayedUnderStrictAppWideJacksonSettings() throws Throwable {
+        ObjectMapper strict = JsonMapper.builder()
+                .changeDefaultPropertyInclusion(value -> value.withValueInclusion(JsonInclude.Include.NON_DEFAULT))
+                .enable(DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES)
+                .build();
+        aspect = new IdempotencyAspect(storage, properties, strict, null);
+        setupSpelMethod("pay", "abc");
+        var entity = ResponseEntity.ok(List.<Receipt>of());
+        when(storage.get("abc")).thenReturn(Optional.empty());
+        when(storage.acquireLock(eq("abc"), any(Duration.class))).thenReturn("lock-token");
+        when(joinPoint.proceed()).thenReturn(entity);
+        aspect.handleIdempotent(joinPoint);
+        ArgumentCaptor<IdempotencyResult> stored = ArgumentCaptor.forClass(IdempotencyResult.class);
+        verify(storage).store(eq("abc"), stored.capture(), any(Duration.class));
+        when(storage.get("abc")).thenReturn(Optional.of(stored.getValue()));
+
+        assertThat(aspect.handleIdempotent(joinPoint)).isEqualTo(entity);
+        verify(joinPoint).proceed();
+    }
+
+    // Jackson 3 would name getURL() "URL" and write a STRING-shaped date with "Z"
+    @Test
+    void entryFrom1x_withAcronymGetterAndStringDate_isStillMatchedAndReadable() throws Throwable {
+        var link = new Link();
+        link.setURL("u");
+        setupSpelMethod("link", "abc", link);
+        String hashedBy1x = """
+                ["abc",{"at":"1970-01-01T00:00:00.000+00:00","url":"u"}]""";
+        when(storage.get("abc")).thenReturn(Optional.of(
+                new IdempotencyResult("{\"url\":\"u\"}", Link.class.getName(), sha256(hashedBy1x.getBytes()))));
+
+        assertThat(((Link) aspect.handleIdempotent(joinPoint)).getURL()).isEqualTo("u");
+    }
+
+    @Test
+    void responseEntity_isReplayedWithStatusHeadersAndTypedBody() throws Throwable {
+        setupSpelMethod("pay", "abc");
+        var body = List.of(new Receipt("r1", new BigDecimal("1.10")));
+        when(storage.get("abc")).thenReturn(Optional.empty());
+        when(storage.acquireLock(eq("abc"), any(Duration.class))).thenReturn("lock-token");
+        when(joinPoint.proceed()).thenReturn(ResponseEntity.status(201)
+                .header("Location", "/payments/1")
+                .header("Set-Cookie", "session=secret")
+                .body(body));
+        aspect.handleIdempotent(joinPoint);
+        ArgumentCaptor<IdempotencyResult> stored = ArgumentCaptor.forClass(IdempotencyResult.class);
+        verify(storage).store(eq("abc"), stored.capture(), any(Duration.class));
+        assertThat(stored.getValue().body()).doesNotContain("secret");
+        when(storage.get("abc")).thenReturn(Optional.of(stored.getValue()));
+
+        ResponseEntity<?> replayed = (ResponseEntity<?>) aspect.handleIdempotent(joinPoint);
+
+        assertThat(replayed.getStatusCode().value()).isEqualTo(201);
+        assertThat(replayed.getHeaders().getFirst("location")).isEqualTo("/payments/1");
+        assertThat(replayed.getHeaders().getFirst("Set-Cookie")).isNull();
+        assertThat(replayed.getBody()).isEqualTo(body);
+        verify(joinPoint).proceed();
+    }
+
+    @Test
+    void responseEntity_keepsSubtypesInBody() throws Exception {
+        Method method = TestService.class.getMethod("refunds");
+        var entity = ResponseEntity.ok(List.<Refund>of(new CardRefund("r1")));
+
+        String json = ResponseEntityJson.write(objectMapper, method, entity);
+
+        assertThat(ResponseEntityJson.read(objectMapper, method, json)).isEqualTo(entity);
+    }
+
+    @Test
+    void responseEntityStoredBy1x_isReplayed() throws Throwable {
+        setupSpelMethod("pay", "abc");
+        String storedBy1x = """
+                {"headers":{"Location":["/payments/1"],"Set-Cookie":["session=secret"]},\
+                "body":[{"id":"r1","amount":1.10}],"statusCode":"CREATED","statusCodeValue":201}""";
+        when(storage.get("abc")).thenReturn(Optional.of(
+                new IdempotencyResult(storedBy1x, ResponseEntity.class.getName())));
+
+        ResponseEntity<?> replayed = (ResponseEntity<?>) aspect.handleIdempotent(joinPoint);
+
+        assertThat(replayed.getStatusCode().value()).isEqualTo(201);
+        assertThat(replayed.getHeaders().getFirst("Location")).isEqualTo("/payments/1");
+        assertThat(replayed.getHeaders().getFirst("Set-Cookie")).isNull();
+        assertThat(replayed.getBody()).isEqualTo(List.of(new Receipt("r1", new BigDecimal("1.10"))));
+        verify(joinPoint, never()).proceed();
+    }
+
+    // 2.0.0 stored HttpHeaders getters instead of header names, so its headers cannot be restored
+    @Test
+    void responseEntityStoredBy200_isReplayedWithoutHeaders() throws Throwable {
+        setupSpelMethod("pay", "abc");
+        String storedBy200 = """
+                {"headers":{"empty":false,"connection":[],"ifModifiedSince":-1},\
+                "body":[{"id":"r1","amount":1.10}],"statusCode":"CREATED"}""";
+        when(storage.get("abc")).thenReturn(Optional.of(
+                new IdempotencyResult(storedBy200, ResponseEntity.class.getName())));
+
+        ResponseEntity<?> replayed = (ResponseEntity<?>) aspect.handleIdempotent(joinPoint);
+
+        assertThat(replayed.getStatusCode().value()).isEqualTo(201);
+        assertThat(replayed.getHeaders().isEmpty()).isTrue();
+        assertThat(replayed.getBody()).isEqualTo(List.of(new Receipt("r1", new BigDecimal("1.10"))));
         verify(joinPoint, never()).proceed();
     }
 

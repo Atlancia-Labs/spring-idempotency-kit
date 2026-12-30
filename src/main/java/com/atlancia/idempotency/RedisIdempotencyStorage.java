@@ -5,6 +5,7 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 
 import org.springframework.data.redis.core.ScanOptions;
 import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
@@ -47,7 +48,11 @@ public class RedisIdempotencyStorage implements IdempotencyStorage {
             return Optional.empty();
         }
         try {
-            return Optional.of(objectMapper.readValue(json, IdempotencyResult.class));
+            // A null requestHash is normal, whatever the application demands of its own JSON
+            return Optional.of(objectMapper.readerFor(IdempotencyResult.class)
+                    .without(DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
+                            DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
+                    .readValue(json));
         } catch (JacksonException e) {
             throw new RuntimeException("Failed to deserialize idempotency result", e);
         }

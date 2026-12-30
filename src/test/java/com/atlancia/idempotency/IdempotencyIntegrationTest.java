@@ -1,5 +1,6 @@
 package com.atlancia.idempotency;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
@@ -10,7 +11,9 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.EnableAspectJAutoProxy;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -21,13 +24,19 @@ import org.springframework.web.bind.annotation.RestController;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.net.URI;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -101,6 +110,13 @@ class IdempotencyIntegrationTest {
             return Map.of("count", callCount.incrementAndGet());
         }
 
+        @PostMapping("/test/response-entity")
+        @Idempotent(key = "#id")
+        public ResponseEntity<?> responseEntityEndpoint(@RequestHeader("X-Request-Id") String id) {
+            return ResponseEntity.created(URI.create("/things/" + id))
+                    .body(Map.of("count", callCount.incrementAndGet()));
+        }
+
         public int getCallCount() {
             return callCount.get();
         }
@@ -128,6 +144,9 @@ class IdempotencyIntegrationTest {
 
     @Autowired
     private MeterRegistry meterRegistry;
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
 
     @Test
     void spelKey_firstCallExecutes_secondReturnsCached() throws Exception {
@@ -165,6 +184,35 @@ class IdempotencyIntegrationTest {
                 .andExpect(jsonPath("$.count").value(1));
 
         assertThat(testController.getCallCount()).isEqualTo(1);
+    }
+
+    @Test
+    void responseEntity_replayKeepsStatusHeadersAndBody() throws Exception {
+        testController.resetCount();
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            mockMvc.perform(post("/test/response-entity")
+                            .header("X-Request-Id", "re-1"))
+                    .andExpect(status().isCreated())
+                    .andExpect(header().string("Location", "/things/re-1"))
+                    .andExpect(jsonPath("$.count").value(1));
+        }
+
+        assertThat(testController.getCallCount()).isEqualTo(1);
+    }
+
+    @Test
+    void storedEntry_isReadableUnderStrictAppWideJacksonSettings() {
+        ObjectMapper strict = JsonMapper.builder()
+                .enable(DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES)
+                .changeDefaultPropertyInclusion(value -> value.withValueInclusion(JsonInclude.Include.NON_NULL))
+                .build();
+        var storage = new RedisIdempotencyStorage(redisTemplate, strict, "strict:");
+        var result = new IdempotencyResult("\"ok\"", "java.lang.String");
+
+        storage.store("k", result, Duration.ofMinutes(1));
+
+        assertThat(storage.get("k")).contains(result);
     }
 
     @Test

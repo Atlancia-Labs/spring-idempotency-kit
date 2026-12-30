@@ -1,5 +1,6 @@
 package com.atlancia.idempotency;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
 import jakarta.servlet.http.HttpServletRequest;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
@@ -14,18 +15,26 @@ import org.springframework.expression.ExpressionParser;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
+import tools.jackson.core.json.JsonWriteFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.MapperFeature;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectWriter;
 import tools.jackson.databind.SerializationFeature;
 import tools.jackson.databind.cfg.DateTimeFeature;
+import tools.jackson.databind.ext.sql.JavaSqlDateSerializer;
 import tools.jackson.databind.module.SimpleModule;
 import tools.jackson.databind.ser.std.ToStringSerializer;
+import tools.jackson.databind.util.StdDateFormat;
 
 import java.lang.reflect.Method;
 import java.security.MessageDigest;
+import java.text.FieldPosition;
+import java.text.SimpleDateFormat;
 import java.time.Duration;
 import java.time.Month;
+import java.time.Year;
+import java.util.Date;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Optional;
@@ -38,7 +47,7 @@ public class IdempotencyAspect {
     private final IdempotencyStorage storage;
     private final IdempotencyProperties properties;
     private final ObjectMapper objectMapper;
-    private final ObjectMapper hashObjectMapper;
+    private final ObjectWriter hashWriter;
     private final IdempotencyMetrics metrics;
     private final ExpressionParser spelParser = new SpelExpressionParser();
     private final ParameterNameDiscoverer parameterNameDiscoverer = new DefaultParameterNameDiscoverer();
@@ -50,18 +59,35 @@ public class IdempotencyAspect {
         this.storage = storage;
         this.properties = properties;
         // Redis may hold entries written by 1.x (Jackson 2 with Spring Boot 3 defaults), so keep that JSON format
-        this.objectMapper = objectMapper.rebuild()
+        var builder = objectMapper.rebuild()
                 .configureForJackson2()
                 .disable(DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS, DateTimeFeature.WRITE_DURATIONS_AS_TIMESTAMPS)
-                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                // This mapper only reads back what the library wrote, so the application's strictness does not apply
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                        DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
+                        DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
                 .enable(MapperFeature.DETECT_PARAMETER_NAMES)
+                .accessorNaming(new Jackson2Naming(objectMapper.serializationConfig().getAccessorNaming()))
                 .addModule(new SimpleModule()
                         .addSerializer(Month.class, ToStringSerializer.instance)
-                        .addSerializer(Locale.class, ToStringSerializer.instance))
-                .build();
-        this.hashObjectMapper = this.objectMapper.rebuild()
+                        .addSerializer(Locale.class, ToStringSerializer.instance));
+        if (objectMapper.serializationConfig().getDateFormat() instanceof StdDateFormat dateFormat) {
+            // Otherwise a date field with shape = STRING ends in "Z" where 1.x wrote "+00:00"
+            builder.defaultDateFormat(dateFormat.withZeroOffsetAsZ(false));
+        }
+        this.objectMapper = builder.build();
+        // Request hashes must equal 1.x ones byte for byte. Stored results keep full date precision.
+        this.hashWriter = this.objectMapper.rebuild()
                 .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
-                .build();
+                .withConfigOverride(Year.class, override -> override.setFormat(
+                        JsonFormat.Value.forShape(JsonFormat.Shape.STRING)))
+                .addModule(new SimpleModule()
+                        .addSerializer(java.sql.Date.class,
+                                JavaSqlDateSerializer.instance.withFormat(false, new ToStringDateFormat())))
+                .build()
+                .writer()
+                // 1.x escaped emoji and other supplementary characters
+                .without(JsonWriteFeature.COMBINE_UNICODE_SURROGATES_IN_UTF8);
         this.metrics = metrics;
     }
 
@@ -87,7 +113,7 @@ public class IdempotencyAspect {
                 verifyRequestMatch(requestMatch, cached.get(), requestHash, key);
                 log.debug("Idempotency cache hit for key={}, outcome=hit", key);
                 if (metrics != null) metrics.recordCacheHit();
-                return deserialize(cached.get(), method.getReturnType());
+                return deserialize(cached.get(), method);
             }
         } catch (IdempotencyMismatchException e) {
             throw e;
@@ -117,7 +143,7 @@ public class IdempotencyAspect {
 
         if (lockToken == null) {
             if (metrics != null) metrics.recordLockRejected();
-            return handleConcurrent(key, strategy, method.getReturnType(), requestMatch, requestHash);
+            return handleConcurrent(key, strategy, method, requestMatch, requestHash);
         }
 
         if (metrics != null) {
@@ -148,7 +174,9 @@ public class IdempotencyAspect {
             }
             String serialized;
             try {
-                serialized = objectMapper.writeValueAsString(result);
+                serialized = isResponseEntity(method)
+                        ? ResponseEntityJson.write(objectMapper, method, result)
+                        : objectMapper.writeValueAsString(result);
             } catch (Exception e) {
                 if (metrics != null) metrics.recordSerializationError();
                 throw new RuntimeException("Failed to serialize idempotency result", e);
@@ -216,7 +244,7 @@ public class IdempotencyAspect {
         return value.toString();
     }
 
-    private Object handleConcurrent(String key, ConcurrentStrategy strategy, Class<?> returnType,
+    private Object handleConcurrent(String key, ConcurrentStrategy strategy, Method method,
                                     RequestMatchStrategy requestMatch, String requestHash) {
         if (strategy == ConcurrentStrategy.REJECT) {
             log.debug("Idempotency concurrent reject for key={}, outcome=conflict, strategy=reject", key);
@@ -237,7 +265,7 @@ public class IdempotencyAspect {
                     verifyRequestMatch(requestMatch, cached.get(), requestHash, key);
                     log.debug("Idempotency wait resolved for key={}, outcome=hit", key);
                     if (metrics != null) metrics.recordCacheHit();
-                    return deserialize(cached.get(), returnType);
+                    return deserialize(cached.get(), method);
                 }
                 try {
                     Thread.sleep(currentInterval);
@@ -270,7 +298,7 @@ public class IdempotencyAspect {
 
     private String computeRequestHash(Object[] args) {
         try {
-            byte[] serialized = hashObjectMapper.writeValueAsBytes(args);
+            byte[] serialized = hashWriter.writeValueAsBytes(args);
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(serialized);
             return HexFormat.of().formatHex(digest);
         } catch (Exception e) {
@@ -279,12 +307,27 @@ public class IdempotencyAspect {
         }
     }
 
-    private Object deserialize(IdempotencyResult result, Class<?> returnType) {
+    private Object deserialize(IdempotencyResult result, Method method) {
         try {
-            return objectMapper.readValue(result.body(), returnType);
+            return isResponseEntity(method)
+                    ? ResponseEntityJson.read(objectMapper, method, result.body())
+                    : objectMapper.readValue(result.body(), method.getReturnType());
         } catch (Exception e) {
             if (metrics != null) metrics.recordSerializationError();
             throw new RuntimeException("Failed to deserialize cached idempotency result", e);
+        }
+    }
+
+    // Compared by name because spring-web is optional
+    private static boolean isResponseEntity(Method method) {
+        return method.getReturnType().getName().equals("org.springframework.http.ResponseEntity");
+    }
+
+    // 1.x hashed java.sql.Date as toString(), which follows the default time zone at the time of the request
+    private static final class ToStringDateFormat extends SimpleDateFormat {
+        @Override
+        public StringBuffer format(Date date, StringBuffer out, FieldPosition position) {
+            return out.append(date);
         }
     }
 }
